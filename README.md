@@ -1,6 +1,6 @@
 # ai
 
-**Quick questions and shell commands from the command line, through Codex or Claude Code.**
+**Quick questions and shell commands from the command line, through Codex, Claude Code or OpenCode Go.**
 
 <table>
 <tr>
@@ -29,7 +29,7 @@
 </tr>
 </table>
 
-- **No API keys.** If `codex` or `claude` runs on your machine, `ai` does too.
+- **No extra API keys.** `ai` uses your existing CLI login.
 - **Fast.** No coding-agent system prompt, no tools, no MCP servers get included in the prompt.
 - **No quotes.** Apostrophes, `$` and `?` just work, after a one-time `ai --setup`.
 - **Pretty output.** Markdown renders as it streams in.
@@ -71,6 +71,19 @@ git diff | ai write a commit message
 ai -t which dependencies in go.mod are out of date?
 ```
 
+**List models, aliases and reasoning effort levels**
+
+```sh
+ai --models                     # Current provider
+ai --models -p opencode         # One provider
+ai --models --all               # All providers
+ai --models --all --refresh     # Ignore the 24-hour cache
+```
+
+`ai --config` shows the last known models immediately. It checks the selected provider in the background if the cache is missing, is a day old, or the CLI executable changed. `ai --models` waits for the same check. Ordinary questions never wait for model discovery.
+
+Each provider has a separate file in `~/.cache/ai/models/` (or `$XDG_CACHE_HOME/ai/models/`). If discovery fails, `ai` keeps the last successful list or uses local defaults. `--refresh` reports failures with a nonzero exit code. A full model ID stays pinned even if it leaves the list.
+
 **Change settings**
 
 ```sh
@@ -93,7 +106,7 @@ And then you still get raw Markdown, no terminal context, and no safe way to run
 
 ## Install
 
-You need Go 1.27 and either [Codex](https://github.com/openai/codex) or [Claude Code](https://github.com/anthropics/claude-code), installed and logged in.
+You need Go 1.27 and one CLI installed and logged in: [Codex](https://github.com/openai/codex), [Claude Code](https://github.com/anthropics/claude-code) or [OpenCode Go](https://opencode.ai/docs/console/go/). For OpenCode Go, use `opencode` v2.5.1 or later and connect OpenCode Go with `/connect`.
 
 ```sh
 go install -ldflags "-s -w" github.com/FallDownTheSystem/ai-cli/cmd/ai@latest
@@ -114,7 +127,7 @@ Flags go before the prompt. Everything after them is the prompt, so `ai what doe
 | `-e`, `--execute` | Write a command for your shell, ask before running it |
 | `-c`, `--continue` | Send the terminal since the last `ai` question. `-cc` or `-c3` reaches further back |
 | `-t`, `--tools` | Let the model read files in this folder and search the web |
-| `-p`, `--provider` | `codex` or `claude`, for this run |
+| `-p`, `--provider` | `codex`, `claude` or `opencode`, for this run |
 | `-m`, `--model` | Model name or alias, for this run |
 | `--stream`, `--no-stream` | Show the answer as it's written, or only once it's done |
 | `--config [key=value...]` | Open the settings picker, or set keys directly |
@@ -141,6 +154,8 @@ ai --config model=        # an empty value clears the key
 | `provider` | `AI_PROVIDER` | `codex` |
 | `codex.model`, `claude.model` | `AI_MODEL` | `luna`, `sonnet` |
 | `codex.path`, `claude.path` | `AI_CODEX_PATH`, `AI_CLAUDE_PATH` | found on `PATH` |
+| `opencode.model` | `AI_MODEL` | `deepseek-v4.1-flash` |
+| `opencode.path` | `AI_OPENCODE_PATH` | found on `PATH` or in `~/.opencode/bin` |
 | `effort` | `AI_EFFORT` | `low` |
 | `instructions` | `AI_INSTRUCTIONS` | none; added to every prompt, such as `Answer in Finnish.` |
 | `shell` | `AI_SHELL` | the shell that started `ai` |
@@ -150,6 +165,13 @@ ai --config model=        # an empty value clears the key
 | `style` | `GLAMOUR_STYLE` | `dark` (also `light`, `dracula`, `tokyo-night`, `pink`, `ascii`, `notty`, or a JSON file) |
 
 Model aliases: `luna`, `terra`, `sol` and `astra` for Codex (each picks the newest model in that family), `haiku`, `sonnet`, `opus` and `fable` for Claude. Full model names work too.
+
+For OpenCode Go, `opencode` and `opencode-go` select the same subscription. Use a bare model ID or the full `opencode-go/` name. A `#variant` suffix overrides `effort`. If `ai` doesn't know the model's effort levels, it leaves the choice to the model.
+
+```sh
+ai -p opencode -m glm-5.3 explain git stash
+ai --config provider=opencode model=deepseek-v4.1-flash
+```
 
 `ai --config` rewrites the whole file, so hand-written comments don't survive it.
 
@@ -198,7 +220,9 @@ Nothing it can call writes files. `WebFetch` can still open any URL, though, so 
 <details>
 <summary><b>What the model gets</b></summary>
 
-Both providers get `ai`'s own short system prompt instead of their coding-agent one, save no session, and run from the temp directory unless you pass `-t`.
+Each provider gets `ai`'s short system prompt and runs from the temp directory unless you pass `-t`.
+
+- **OpenCode Go** uses `opencode run --standalone` with a separate configuration. `-t` allows only file reads, file searches, web searches and web requests. The CLI stores the session in its login database. `ai` requests its deletion after the run. A forced exit or failed cleanup can leave an archived session.
 
 - **Codex** runs `codex app-server` with an ephemeral thread, a read-only sandbox, and every MCP server, plugin, app, memory and hook in your config turned off for that run.
 - **Claude** runs `claude -p` in safe mode with no tools, MCP servers, slash commands, `CLAUDE.md` or transcript, and with nonessential traffic off.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"os"
 	"slices"
@@ -39,6 +40,7 @@ func runConfig(opts options) int {
 	}
 
 	m := newConfigModel(c)
+	defer m.cancelRefresh()
 	if _, err := tea.NewProgram(m, tea.WithOutput(os.Stderr)).Run(); err != nil {
 		return fail(err)
 	}
@@ -54,7 +56,7 @@ func applyAssignments(c config, current string, assignments []string) error {
 	provider := current
 	for _, a := range assignments {
 		if k, v, ok := strings.Cut(a, "="); ok && strings.TrimSpace(k) == "provider" {
-			provider = strings.ToLower(strings.TrimSpace(v))
+			provider = providerName(strings.TrimSpace(v))
 		}
 	}
 	for _, a := range assignments {
@@ -75,7 +77,11 @@ func applyAssignments(c config, current string, assignments []string) error {
 }
 
 type configModel struct {
-	cfg config
+	cfg           config
+	catalogs      map[string]modelCatalog
+	requested     map[string]bool
+	ctx           context.Context
+	cancelRefresh context.CancelFunc
 	// shell is the shell ai detects when the file names none.
 	shell string
 	// shells are looked up on PATH once, since a lookup per keypress is slow.
@@ -93,7 +99,13 @@ func newConfigModel(c config) *configModel {
 	in := textinput.New()
 	in.Prompt = ""
 	in.SetWidth(60)
+	ctx, cancel := context.WithCancel(context.Background())
+	catalogs := map[string]modelCatalog{}
+	for _, p := range providers {
+		catalogs[p.name] = p.localModels()
+	}
 	return &configModel{
+		ctx: ctx, cancelRefresh: cancel, catalogs: catalogs, requested: map[string]bool{},
 		cfg:    c,
 		shell:  selectShell(unsetValue("shell")).name,
 		shells: shellChoices(),
@@ -130,7 +142,13 @@ func (m *configModel) model() string {
 // effortSupported reports whether the selected model accepts the effort, which
 // can stop being true when the model changes after the effort was picked.
 func (m *configModel) effortSupported() bool {
-	return slices.Contains(m.provider().efforts(m.model()), m.cfg.value("effort"))
+	info, _ := m.modelInfo()
+	return info.acceptsEffort(m.cfg.value("effort"))
+}
+
+func (m *configModel) modelInfo() (modelInfo, bool) {
+	p := m.provider()
+	return p.lookupModel(m.catalogs[p.name], m.model())
 }
 
 // choices are the values ←/→ cycles through, or nil for a row that is typed.
@@ -142,9 +160,13 @@ func (m *configModel) choices(k keySpec) []string {
 	case k.kind == boolValue:
 		list = []string{"true", "false"}
 	case k.field == "model":
-		list = m.provider().models
+		list = m.catalogs[m.provider().name].choices()
 	case k.key == "effort":
-		list = m.provider().efforts(m.model())
+		info, _ := m.modelInfo()
+		if info.Efforts == nil {
+			return nil // No choices from the provider. Keep the row editable.
+		}
+		list = info.Efforts
 	case k.key == "shell":
 		list = m.shells
 	case k.key == "style":
@@ -172,15 +194,44 @@ func (m *configModel) rowDefault(k keySpec) string {
 }
 
 func (m *configModel) display(k keySpec) string {
-	if v := m.cfg[k.key]; v != "" {
-		return v
+	value := m.cfg[k.key]
+	if value == "" {
+		value = "default (" + m.rowDefault(k) + ")"
 	}
-	return "default (" + m.rowDefault(k) + ")"
+	if k.field == "model" {
+		if info, ok := m.modelInfo(); ok && slices.Contains(info.Aliases, m.model()) {
+			value += " (" + info.ID + ")"
+		}
+	}
+	return value
 }
 
-func (m *configModel) Init() tea.Cmd { return nil }
+type catalogMsg struct {
+	provider string
+	models   modelCatalog
+}
+
+func (m *configModel) Init() tea.Cmd { return m.refreshModels() }
+
+func (m *configModel) refreshModels() tea.Cmd {
+	p := m.provider()
+	if m.requested[p.name] {
+		return nil
+	}
+	m.requested[p.name] = true
+	// Capture settings on the UI thread. Only Update writes to the picker.
+	ctx, path := m.ctx, m.cfg.value(providerKey(p.name, "path"))
+	return func() tea.Msg {
+		models, _ := p.refresh(ctx, path, false)
+		return catalogMsg{p.name, models}
+	}
+}
 
 func (m *configModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if result, ok := msg.(catalogMsg); ok {
+		m.catalogs[result.provider] = result.models
+		return m, nil
+	}
 	if size, ok := msg.(tea.WindowSizeMsg); ok {
 		m.width = size.Width
 		m.input.SetWidth(max(size.Width-24, 20))
@@ -219,6 +270,9 @@ func (m *configModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.save()
 	case "esc", "q":
 		return m.cancel()
+	}
+	if k.kind == providerValue {
+		return m, m.refreshModels()
 	}
 	return m, nil
 }

@@ -55,9 +55,13 @@ type progress struct {
 }
 
 func newProgress(p provider) progress {
+	label := capitalize(p.spec.name) + " · " + capitalize(p.model)
+	if p.effort != "" {
+		label += " · " + capitalize(p.effort)
+	}
 	return progress{
 		spinner: spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(lipgloss.NewStyle().Foreground(accent))),
-		label:   capitalize(p.spec.name) + " · " + capitalize(p.model) + " · " + capitalize(p.effort),
+		label:   label,
 		start:   time.Now(),
 		width:   terminalWidth(),
 	}

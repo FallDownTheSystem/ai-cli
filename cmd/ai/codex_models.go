@@ -25,12 +25,26 @@ var codexAliases = []codexAlias{
 	{"astra", "gpt-6-astra"},
 }
 
-func codexAliasNames() []string {
-	names := make([]string, len(codexAliases))
-	for i, a := range codexAliases {
-		names[i] = a.name
+// Both the local cache and the server order models by picker priority.
+func withFamilyAliases(models modelCatalog) modelCatalog {
+	for _, a := range codexAliases {
+		models.addAlias(a.name, func(id string) bool { return strings.HasSuffix(id, "-"+a.name) })
 	}
-	return names
+	return models
+}
+
+func localRPCModels() modelCatalog {
+	local := loadCodexCatalog()
+	var models modelCatalog
+	for _, m := range local {
+		models = append(models, modelInfo{ID: m.Slug, Efforts: local.efforts(m.Slug), Tools: true})
+	}
+	if len(models) == 0 {
+		for _, a := range codexAliases {
+			models = append(models, modelInfo{ID: a.fallbackSlug, Efforts: local.efforts(a.name), Tools: true})
+		}
+	}
+	return withFamilyAliases(models)
 }
 
 // codexCatalog is the list of models Codex keeps fresh in its cache, newest
@@ -62,8 +76,10 @@ func (m *codexModelInfo) UnmarshalJSON(data []byte) error {
 // for efforts on every frame.
 var loadCodexCatalog = sync.OnceValue(readCodexCatalog)
 
+func rpcCachePath() string { return filepath.Join(codexHome(), "models_cache.json") }
+
 func readCodexCatalog() codexCatalog {
-	data, err := os.ReadFile(filepath.Join(codexHome(), "models_cache.json"))
+	data, err := os.ReadFile(rpcCachePath())
 	if err != nil {
 		return nil
 	}

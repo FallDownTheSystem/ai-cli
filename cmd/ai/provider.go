@@ -17,9 +17,12 @@ import (
 // efforts each model accepts, and how it runs a call.
 type providerSpec struct {
 	name         string
-	models       []string
+	alias        string
 	defaultModel string
-	efforts      func(model string) []string
+	fallback     func() modelCatalog
+	discover     func(context.Context, string) (modelCatalog, error)
+	modelPrefix  string
+	nativeCache  func() string
 	// installPaths are checked when the CLI is not on PATH.
 	installPaths []string
 	complete     func(ctx context.Context, p provider, c call) (string, error)
@@ -28,6 +31,7 @@ type providerSpec struct {
 // A provider runs one stateless prompt through a subscription-backed agent CLI.
 type provider struct {
 	spec   providerSpec
+	models modelCatalog
 	bin    string
 	model  string
 	effort string
@@ -38,7 +42,17 @@ func (p provider) complete(ctx context.Context, c call) (string, error) {
 }
 
 // providers are the agent CLIs ai can run, in the order the settings picker shows them.
-var providers = []providerSpec{claudeSpec, codexSpec}
+var providers = []providerSpec{claudeSpec, codexSpec, goSpec}
+
+func providerName(name string) string {
+	name = strings.ToLower(name)
+	for _, p := range providers {
+		if p.alias != "" && name == p.alias {
+			return p.name
+		}
+	}
+	return name
+}
 
 func providerNames() []string {
 	names := make([]string, len(providers))
@@ -66,7 +80,13 @@ func newProvider(s settings) (provider, error) {
 	if err != nil {
 		return provider{}, err
 	}
-	return provider{spec: spec, bin: bin, model: s.model, effort: s.effort}, nil
+	models := spec.localModels()
+	info, _ := spec.lookupModel(models, s.model)
+	if !info.acceptsEffort(s.effort) {
+		// A global effort can be invalid after changing models. Let the model choose.
+		s.effort = ""
+	}
+	return provider{spec: spec, bin: bin, models: models, model: s.model, effort: s.effort}, nil
 }
 
 func findBinary(configured, name string, fallbacks ...string) (string, error) {

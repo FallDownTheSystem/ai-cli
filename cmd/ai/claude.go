@@ -9,15 +9,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
 var claudeSpec = providerSpec{
 	name: "claude",
 	// The Claude CLI resolves these aliases itself, to the newest model of each family.
-	models:       []string{"haiku", "sonnet", "opus", "fable"},
+	fallback:     localStreamModels,
 	defaultModel: "sonnet",
-	efforts:      func(string) []string { return []string{"low", "medium", "high", "xhigh", "max"} },
+	discover:     discoverStream,
 	installPaths: []string{filepath.Join(homeDir(), ".local", "bin", "claude")},
 	complete:     completeClaude,
 }
@@ -41,6 +42,77 @@ func completeClaude(ctx context.Context, p provider, c call) (string, error) {
 	return turn.answer(agent.wait(ctx))
 }
 
+func localStreamModels() modelCatalog {
+	var models modelCatalog
+	for _, id := range []string{"haiku", "sonnet", "opus", "fable"} {
+		models = append(models, modelInfo{ID: id, Efforts: []string{"low", "medium", "high", "xhigh", "max"}, Tools: true})
+	}
+	return models
+}
+
+// A control request initializes the CLI without sending a user message.
+func discoverStream(ctx context.Context, bin string) (modelCatalog, error) {
+	cmd := exec.CommandContext(ctx, bin, "-p", "--safe-mode", "--disable-slash-commands", "--strict-mcp-config", "--tools", "", "--no-session-persistence", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose")
+	cmd.Dir = os.TempDir()
+	cmd.Stdin = strings.NewReader(`{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}` + "\n")
+	proc, err := startAgent(cmd)
+	if err != nil {
+		return nil, err
+	}
+	defer proc.stop()
+	for line := range proc.lines() {
+		if models := streamModels(line); len(models) > 0 {
+			return models, nil
+		}
+	}
+	return nil, errors.New("no models in initialization response")
+}
+
+func streamModels(line []byte) modelCatalog {
+	var msg struct {
+		Type     string
+		Response struct {
+			RequestID string `json:"request_id"`
+			Response  struct {
+				Models []struct {
+					Value, ResolvedModel, DisplayName string
+					SupportsEffort                    *bool
+					SupportedEffortLevels             []string
+				}
+			}
+		}
+	}
+	if json.Unmarshal(line, &msg) != nil || msg.Type != "control_response" || msg.Response.RequestID != "models" {
+		return nil
+	}
+	var models modelCatalog
+	for _, item := range msg.Response.Response.Models {
+		id := cmp.Or(item.ResolvedModel, item.Value)
+		if item.Value == "" {
+			continue
+		}
+		i := slices.IndexFunc(models, func(m modelInfo) bool { return m.ID == id })
+		if i < 0 {
+			i = len(models)
+			models = append(models, modelInfo{ID: id, Name: item.DisplayName, Tools: true})
+		}
+		if models[i].Efforts == nil {
+			models[i].Efforts = item.SupportedEffortLevels
+			if item.SupportsEffort != nil && !*item.SupportsEffort {
+				models[i].Efforts = []string{}
+			}
+		}
+		if item.Value != id && !slices.Contains(models[i].Aliases, item.Value) {
+			models[i].Aliases = append(models[i].Aliases, item.Value)
+		}
+	}
+	// Some families only appear as a full ID with a context-window suffix.
+	for _, alias := range localStreamModels() {
+		models.addAlias(alias.ID, func(id string) bool { return strings.Contains(id, "-"+alias.ID+"-") })
+	}
+	return models
+}
+
 // claudeTools are read-only: they look at files and the web but change nothing.
 const claudeTools = "Read,Grep,Glob,WebSearch,WebFetch"
 
@@ -60,13 +132,15 @@ func claudeArgs(p provider, c call) []string {
 		"--strict-mcp-config",
 		"--no-session-persistence",
 		"--model", p.model,
-		"--effort", p.effort,
 		// Replaces the whole default agent prompt, so no tool, skill or
 		// output-style text reaches the model.
 		"--system-prompt", c.system,
 		"--output-format", "stream-json",
 		"--include-partial-messages",
 		"--verbose",
+	}
+	if p.effort != "" {
+		args = append(args, "--effort", p.effort)
 	}
 	if c.tools {
 		args = append(args,

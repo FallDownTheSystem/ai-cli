@@ -21,9 +21,10 @@ import (
 
 var codexSpec = providerSpec{
 	name:         "codex",
-	models:       codexAliasNames(),
+	fallback:     localRPCModels,
+	nativeCache:  rpcCachePath,
 	defaultModel: "luna",
-	efforts:      func(model string) []string { return loadCodexCatalog().efforts(model) },
+	discover:     discoverRPC,
 	complete:     completeCodex,
 }
 
@@ -32,6 +33,9 @@ var codexSpec = providerSpec{
 func completeCodex(ctx context.Context, p provider, c call) (string, error) {
 	catalog := loadCodexCatalog()
 	model := catalog.slug(p.model)
+	if info, ok := p.models.lookup(p.model); ok {
+		model = info.ID
+	}
 	args := codexArgs(c)
 	if path, ok := writeCodexCatalog(catalog, model); ok {
 		// Removed once the server has stopped, since Windows cannot remove a file
@@ -39,30 +43,17 @@ func completeCodex(ctx context.Context, p provider, c call) (string, error) {
 		defer os.Remove(path)
 		args = append(args, "-c", "model_catalog_json="+tomlString(path))
 	}
-	cmd := exec.CommandContext(ctx, p.bin, args...)
-	cmd.Dir = c.workDir()
-	stdin, err := cmd.StdinPipe()
+	s, stop, err := startRPC(ctx, p.bin, c.workDir(), args)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%s: %w", p.spec.name, err)
 	}
-	agent, err := startAgent(cmd)
-	if err != nil {
-		return "", fmt.Errorf("codex: %w", err)
-	}
-	// The server keeps running until its input closes; nothing is left to wait for
-	// once the turn is over.
-	defer func() {
-		stdin.Close()
-		agent.stop()
-	}()
-
-	s := &codexSession{in: stdin, out: agent}
 	answer, err := s.run(c, model, p.effort)
+	stop()
 	switch {
 	case ctx.Err() != nil:
 		return "", ctx.Err()
 	case errors.Is(err, io.EOF):
-		return "", fmt.Errorf("codex: %w", agent.withStderr(errors.New("the app server stopped")))
+		return "", fmt.Errorf("%s: %w", p.spec.name, s.out.withStderr(errors.New("the app server stopped")))
 	case err != nil:
 		return "", fmt.Errorf("codex: %w", err)
 	}
@@ -172,6 +163,74 @@ type codexSession struct {
 	turn   codexTurn
 }
 
+func startRPC(ctx context.Context, bin, dir string, args []string) (*codexSession, func(), error) {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = dir
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	proc, err := startAgent(cmd)
+	if err != nil {
+		stdin.Close()
+		return nil, nil, err
+	}
+	return &codexSession{in: stdin, out: proc}, func() { stdin.Close(); proc.stop() }, nil
+}
+
+func discoverRPC(ctx context.Context, bin string) (modelCatalog, error) {
+	s, stop, err := startRPC(ctx, bin, os.TempDir(), codexArgs(call{}))
+	if err != nil {
+		return nil, err
+	}
+	defer stop()
+	return s.listModels()
+}
+
+func (s *codexSession) listModels() (modelCatalog, error) {
+	if err := s.initialize(); err != nil {
+		return nil, err
+	}
+	var models modelCatalog
+	params := map[string]any{}
+	seen := map[string]bool{}
+	for {
+		data, err := s.request("model/list", params)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Data []struct {
+				ID, Model, DisplayName    string
+				Hidden                    bool
+				SupportedReasoningEfforts []struct{ ReasoningEffort string }
+			}
+			NextCursor string
+		}
+		if err := json.Unmarshal(data, &page); err != nil {
+			return nil, err
+		}
+		for _, item := range page.Data {
+			if item.Hidden {
+				continue
+			}
+			m := modelInfo{ID: cmp.Or(item.Model, item.ID), Name: item.DisplayName, Tools: true, Efforts: []string{}}
+			for _, level := range item.SupportedReasoningEfforts {
+				m.Efforts = append(m.Efforts, level.ReasoningEffort)
+			}
+			models = append(models, m)
+		}
+		if page.NextCursor == "" {
+			return withFamilyAliases(models), nil
+		}
+		if seen[page.NextCursor] {
+			return nil, errors.New("repeated model list cursor")
+		}
+		seen[page.NextCursor] = true
+		params["cursor"] = page.NextCursor
+	}
+}
+
 type rpcMessage struct {
 	ID     json.RawMessage `json:"id,omitempty"`
 	Method string          `json:"method,omitempty"`
@@ -191,11 +250,14 @@ func (s *codexSession) run(c call, model, effort string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := s.request("turn/start", map[string]any{
+	params := map[string]any{
 		"threadId": thread,
-		"effort":   effort,
 		"input":    []map[string]any{{"type": "text", "text": c.prompt}},
-	}); err != nil {
+	}
+	if effort != "" {
+		params["effort"] = effort
+	}
+	if _, err := s.request("turn/start", params); err != nil {
 		return "", err
 	}
 	for !s.turn.done {

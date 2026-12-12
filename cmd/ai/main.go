@@ -30,9 +30,12 @@ Flags:
   -c, --continue        Send the terminal since the last ai question, for a follow-up
   -cc, -c3, -c=3        Reach back 2 or 3 ai questions (--continue=3)
   -t, --tools           Let the model read files here and search the web, over several turns
-  -p, --provider NAME   Provider for this run: claude or codex
+  -p, --provider NAME   Provider for this run (see provider below)
   -m, --model NAME      Model for this run
   --stream, --no-stream Show the answer as it is written, or only when it is done
+  --models              List models and effort levels for the selected provider
+  --all                 With --models, include every provider
+  --refresh             With --models, refresh even a recent list
   --config [key=value]  Edit every setting in a picker, or set keys directly
   --setup, --init       Add a key handler to the shell's startup file that passes prompts to ai
                         as typed (pwsh, powershell, zsh, bash, fish); through a pipe, print it
@@ -43,9 +46,10 @@ Flags:
 Settings come from flags, then the config file, then the environment.
 
 Config file (~/.config/ai/config.toml), keys for ai --config key=value:
-  provider              codex or claude (default codex)
+  provider              codex (default), claude, or opencode (OpenCode Go)
   model                 codex: luna, terra, sol, astra (default luna); claude: haiku, sonnet, opus, fable (default sonnet)
-  path                  CLI path of the provider (claude.path, codex.path)
+                        opencode: Go model ID (default deepseek-v4.1-flash)
+  path                  CLI path of the provider (for example, opencode.path)
   effort                Reasoning effort (default low); the levels depend on the model
   instructions          Your own instructions, added to every prompt
   shell                 Shell for --execute (default: the calling shell)
@@ -56,7 +60,7 @@ Config file (~/.config/ai/config.toml), keys for ai --config key=value:
 
 Environment fallbacks:
   AI_PROVIDER, AI_MODEL, AI_EFFORT, AI_INSTRUCTIONS, AI_SHELL, AI_STREAM, AI_CONTEXT_COMMANDS, AI_CONTEXT_LINES,
-  AI_CLAUDE_PATH, AI_CODEX_PATH, GLAMOUR_STYLE
+  AI_CLAUDE_PATH, AI_CODEX_PATH, AI_OPENCODE_PATH, GLAMOUR_STYLE
 
 Examples:
   ai how do I find files larger than 1GB
@@ -75,8 +79,9 @@ const (
 )
 
 type options struct {
-	execute bool
-	tools   bool
+	models, all, refresh bool
+	execute              bool
+	tools                bool
 	// depth is how many earlier ai questions -c reaches back; 0 sends no terminal context.
 	depth    int
 	provider string
@@ -118,6 +123,11 @@ func run() int {
 	cfg, err := loadConfig()
 	if err != nil {
 		return fail(err)
+	}
+	if opts.models {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer cancel()
+		return runModels(ctx, opts, cfg)
 	}
 	s := resolve(opts, cfg)
 	provider, err := newProvider(s)
@@ -225,6 +235,18 @@ flags:
 			return opts, errHelp
 		case "-v", "--version":
 			return opts, errVersion
+		case "--models", "--all", "--refresh":
+			if hasValue {
+				return opts, fmt.Errorf("%s takes no value", name)
+			}
+			switch name {
+			case "--models":
+				opts.models = true
+			case "--all":
+				opts.all = true
+			case "--refresh":
+				opts.refresh = true
+			}
 		case "--config":
 			opts.configure = true
 		case "--setup", "--init":
@@ -259,7 +281,7 @@ flags:
 			if err != nil {
 				return opts, err
 			}
-			opts.provider = strings.ToLower(v)
+			opts.provider = providerName(v)
 		case "-m", "--model":
 			v, err := takeValue()
 			if err != nil {
@@ -272,6 +294,12 @@ flags:
 				break flags
 			}
 		}
+	}
+	if (opts.all || opts.refresh) && !opts.models {
+		return opts, errors.New("--all and --refresh require --models")
+	}
+	if opts.models && (opts.configure || opts.setup || opts.tools || opts.depth > 0 || opts.execute || opts.stream != "" || opts.model != "" || i < len(args) || opts.all && opts.provider != "") {
+		return opts, errors.New("usage: ai --models [--all | -p NAME] [--refresh]")
 	}
 	if opts.configure {
 		opts.assignments = args[i:]

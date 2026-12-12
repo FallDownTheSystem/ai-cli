@@ -107,7 +107,7 @@ func (k keySpec) parse(value string) (string, error) {
 		}
 		return strconv.FormatBool(b), nil
 	case providerValue:
-		return strings.ToLower(value), nil
+		return providerName(value), nil
 	}
 	return value, nil
 }
